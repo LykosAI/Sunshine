@@ -39,7 +39,28 @@ namespace video {
     int dynamicRange;  ///< Encoding color depth: 0 = 8-bit, 1 = 10-bit.
     int chromaSamplingType;  ///< Chroma sampling type: 0 = 4:2:0, 1 = 4:4:4.
     int enableIntraRefresh;  ///< Intra refresh setting: 0 = disabled, 1 = enabled.
+    bool hostCursor;  ///< The client draws the cursor from cursor messages, so capture leaves it out of the video.
   };
+
+  /**
+   * @brief How a captured display fits the encoded frame, preserving its aspect ratio.
+   */
+  struct letterbox_t {
+    float scalar;  ///< Encoded-frame pixels per display pixel.
+    float offset_x;  ///< Left border in encoded-frame pixels.
+    float offset_y;  ///< Top border in encoded-frame pixels.
+  };
+
+  /**
+   * @brief Fit a display into an encoded frame, centered with borders on the short axis.
+   *
+   * @param display_width Captured display width.
+   * @param display_height Captured display height.
+   * @param frame_width Encoded frame width.
+   * @param frame_height Encoded frame height.
+   * @return The scale and borders.
+   */
+  letterbox_t letterbox(int display_width, int display_height, int frame_width, int frame_height);
 
   namespace amf {
 

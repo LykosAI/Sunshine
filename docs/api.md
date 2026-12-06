@@ -102,9 +102,9 @@ curl -u user:pass -H "X-CSRF-Token: your_token_here" \
 
 <div class="section_buttons">
 
-| Previous                                    |                                  Next |
-|:--------------------------------------------|--------------------------------------:|
-| [Performance Tuning](performance_tuning.md) | [Troubleshooting](troubleshooting.md) |
+| Previous                                    |                               Next |
+|:--------------------------------------------|-----------------------------------:|
+| [Performance Tuning](performance_tuning.md) | [Cursor Protocol](cursor-protocol.md) |
 
 </div>
 

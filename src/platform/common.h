@@ -404,6 +404,10 @@ namespace platf {
      * @brief Capability bit indicating controller touchpad and motion support.
      */
     constexpr caps_t controller_touch = 0x02;  // Controller touch and motion events
+    /**
+     * @brief Capability bit indicating cursor shape and position messages (LI_FF_HOST_CURSOR).
+     */
+    constexpr caps_t host_cursor = 0x10000;  // Cursor shape and position messages
   };  // namespace platform_caps
 
   /**
@@ -932,6 +936,12 @@ namespace platf {
    * @return `true` if a change has occurred or if it is unknown whether a change occurred.
    */
   bool needs_encoder_reenumeration();
+
+  /**
+   * @brief Check whether the capture backend can report the cursor apart from the video.
+   * @return `true` when a stream can carry cursor shape and position messages.
+   */
+  bool host_cursor_supported();
 
   /**
    * @brief Launch a configured preparation or application command.

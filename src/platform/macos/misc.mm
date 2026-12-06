@@ -625,6 +625,10 @@ namespace platf {
     }
   }
 
+  bool host_cursor_supported() {
+    return false;
+  }
+
   /**
    * @brief macOS high-precision timer implementation backed by a worker thread.
    */

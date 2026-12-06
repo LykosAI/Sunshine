@@ -2511,6 +2511,17 @@ namespace video {
     }
   }
 
+  letterbox_t letterbox(int display_width, int display_height, int frame_width, int frame_height) {
+    const float wd = display_width;
+    const float hd = display_height;
+    const auto scalar = std::fminf(frame_width / wd, frame_height / hd);
+    return {
+      .scalar = scalar,
+      .offset_x = (frame_width - scalar * wd) * 0.5f,
+      .offset_y = (frame_height - scalar * hd) * 0.5f,
+    };
+  }
+
   /**
    * @brief Create a port object or message.
    *
@@ -2522,10 +2533,7 @@ namespace video {
     float wd = display->width;
     float hd = display->height;
 
-    float wt = config.width;
-    float ht = config.height;
-
-    auto scalar = std::fminf(wt / wd, ht / hd);
+    const auto box = letterbox(display->width, display->height, config.width, config.height);
 
     // we initialize scalar_tpcoords and logical dimensions to default values in case they are not set (non-KMS)
     float scalar_tpcoords = 1.0f;
@@ -2539,12 +2547,6 @@ namespace video {
       display_env_logical_height = display->env_logical_height;
     }
 
-    auto w2 = scalar * wd;
-    auto h2 = scalar * hd;
-
-    auto offsetX = (config.width - w2) * 0.5f;
-    auto offsetY = (config.height - h2) * 0.5f;
-
     return input::touch_port_t {
       {
         display->offset_x,
@@ -2556,9 +2558,9 @@ namespace video {
       },
       display->env_width,
       display->env_height,
-      offsetX,
-      offsetY,
-      1.0f / scalar,
+      box.offset_x,
+      box.offset_y,
+      1.0f / box.scalar,
       scalar_tpcoords,
       display_env_logical_width,
       display_env_logical_height

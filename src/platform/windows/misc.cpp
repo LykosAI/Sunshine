@@ -1793,6 +1793,10 @@ namespace platf {
     return utf_utils::to_utf8(hostname);
   }
 
+  bool host_cursor_supported() {
+    return false;
+  }
+
   /**
    * @brief Implements the high-precision timer using Win32 waitable timers.
    */

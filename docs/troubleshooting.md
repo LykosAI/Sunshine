@@ -388,9 +388,9 @@ If you experience stuttering using NVIDIA, try disabling `vsync:fast` in the NVI
 
 <div class="section_buttons">
 
-| Previous      |                    Next |
-|:--------------|------------------------:|
-| [API](api.md) | [Building](building.md) |
+| Previous                              |                    Next |
+|:--------------------------------------|------------------------:|
+| [Cursor Protocol](cursor-protocol.md) | [Building](building.md) |
 
 </div>
 

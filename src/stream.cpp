@@ -9,6 +9,7 @@
 #include <future>
 #include <optional>
 #include <queue>
+#include <unordered_set>
 #include <utility>
 
 // lib includes
@@ -24,6 +25,7 @@ extern "C" {
 
 // local includes
 #include "config.h"
+#include "cursor.h"
 #include "display_device.h"
 #include "globals.h"
 #include "input.h"
@@ -53,6 +55,8 @@ constexpr int IDX_SET_MOTION_EVENT = 13;  ///< Control-stream message index for 
 constexpr int IDX_SET_RGB_LED = 14;  ///< Control-stream message index for set rgb led.
 constexpr int IDX_SET_ADAPTIVE_TRIGGERS = 15;  ///< Control-stream message index for set adaptive triggers.
 constexpr int IDX_SET_PLAYER_LEDS = 16;  ///< Control-stream message index for set player indicator LEDs.
+constexpr int IDX_CURSOR_SHAPE = 17;  ///< Control-stream message index for cursor shape.
+constexpr int IDX_CURSOR_POSITION = 18;  ///< Control-stream message index for cursor position.
 
 static const short packetTypes[] = {
   0x0305,  // Start A
@@ -72,6 +76,8 @@ static const short packetTypes[] = {
   0x5502,  // Set RGB LED (Sunshine protocol extension)
   0x5503,  // Set Adaptive triggers (Sunshine protocol extension)
   0x5504,  // Set player indicator LEDs (Sunshine protocol extension)
+  0x5509,  // Cursor shape (Sunshine protocol extension, docs/cursor-protocol.md)
+  0x5700,  // Cursor position (Sunshine protocol extension, docs/cursor-protocol.md)
 };
 
 namespace asio = boost::asio;
@@ -401,11 +407,12 @@ namespace stream {
     //   broadcast_ctx_t refers to control_server_t
     // Therefore, iterate is implemented further down the source file
     /**
-     * @brief Visit each active control server session.
+     * @brief Service the ENet host once, waiting for traffic if nothing is pending.
      *
-     * @param timeout Maximum time to wait for the operation.
+     * @param host_lock Lock on host_mutex; released while waiting for traffic.
+     * @param timeout Maximum time to wait for traffic.
      */
-    void iterate(std::chrono::milliseconds timeout);
+    void iterate(std::unique_lock<std::mutex> &host_lock, std::chrono::milliseconds timeout);
 
     /**
      * @brief Call the handler for a given control stream message.
@@ -434,8 +441,21 @@ namespace stream {
      * @return Network operation status.
      */
     int send(const std::string_view &payload, net::peer_t peer) {
-      auto packet = enet_packet_create(payload.data(), payload.size(), ENET_PACKET_FLAG_RELIABLE);
-      if (enet_peer_send(peer, 0, packet)) {
+      return send(payload, peer, 0, ENET_PACKET_FLAG_RELIABLE);
+    }
+
+    /**
+     * @brief Send the serialized payload on an ENet channel.
+     *
+     * @param payload Payload body.
+     * @param peer Remote endpoint associated with the socket.
+     * @param channel ENet channel.
+     * @param flags ENet packet flags; 0 sends unreliably.
+     * @return Network operation status.
+     */
+    int send(const std::string_view &payload, net::peer_t peer, enet_uint8 channel, enet_uint32 flags) {
+      auto packet = enet_packet_create(payload.data(), payload.size(), flags);
+      if (enet_peer_send(peer, channel, packet)) {
         enet_packet_destroy(packet);
 
         return -1;
@@ -462,6 +482,9 @@ namespace stream {
 
     ENetAddress _addr;  ///< Local ENet address used by the control channel.
     net::host_t _host;  ///< ENet host object that owns the control socket.
+
+    // The control thread holds this except while it waits for traffic, so the cursor thread can send in between.
+    std::mutex host_mutex;  ///< Guards the ENet host and each session's control cipher and sequence number.
   };
 
   /**
@@ -474,6 +497,7 @@ namespace stream {
     std::jthread video_thread;  ///< Thread that sends encoded video packets.
     std::jthread audio_thread;  ///< Thread that sends encoded audio packets.
     std::jthread control_thread;  ///< Thread that runs the ENet control server.
+    std::jthread cursor_thread;  ///< Thread that sends cursor messages.
 
     asio::io_context io_context;  ///< Asio context used by the UDP broadcast sockets.
 
@@ -548,6 +572,13 @@ namespace stream {
 
       platf::feedback_queue_t feedback_queue;  ///< Queue of controller feedback awaiting control-channel delivery.
       safe::mail_raw_t::event_t<video::hdr_info_t> hdr_queue;  ///< Queue of HDR metadata awaiting control-channel delivery.
+
+      struct {
+        std::unordered_set<std::uint32_t> shapes;  ///< Shapes sent to this client; each is sent once.
+        std::optional<cursor::position_t> position;  ///< Last position sent.
+        std::chrono::steady_clock::time_point sent_at;  ///< When the position last changed.
+        bool resent = false;  ///< Whether the last position was sent again after it settled.
+      } cursor;  ///< Cursor messages sent to a client that draws the host cursor.
     } control;  ///< Runtime state for the encrypted GameStream control channel.
 
     std::uint32_t launch_session_id;  ///< RTSP launch-session ID associated with this stream.
@@ -747,9 +778,16 @@ namespace stream {
     }
   }
 
-  void control_server_t::iterate(std::chrono::milliseconds timeout) {
+  void control_server_t::iterate(std::unique_lock<std::mutex> &host_lock, std::chrono::milliseconds timeout) {
     ENetEvent event;
-    auto res = enet_host_service(_host.get(), &event, (enet_uint32) timeout.count());
+    auto res = enet_host_service(_host.get(), &event, 0);
+    if (res == 0) {
+      host_lock.unlock();
+      enet_uint32 condition = ENET_SOCKET_WAIT_RECEIVE;
+      enet_socket_wait(_host->socket, &condition, (enet_uint32) timeout.count());
+      host_lock.lock();
+      res = enet_host_service(_host.get(), &event, 0);
+    }
 
     if (res > 0) {
       auto session = get_session(event.peer, event.data);
@@ -1157,6 +1195,113 @@ namespace stream {
   }
 
   /**
+   * @brief Encrypt and send one control message with a payload of any size.
+   *
+   * The caller holds control_server_t::host_mutex.
+   *
+   * @param server Control server owning the session's peer.
+   * @param session Session to send to.
+   * @param type Control message type.
+   * @param payload Message payload after the control header.
+   * @param channel ENet channel.
+   * @param flags ENet packet flags; 0 sends unreliably.
+   * @return 0 on success.
+   */
+  int send_control_message(control_server_t *server, session_t *session, std::uint16_t type, std::string_view payload, enet_uint8 channel, enet_uint32 flags) {
+    constexpr std::size_t max_plaintext = sizeof(control_header_v2) + cursor::shape_header_size + cursor::max_shape_chunk;
+    thread_local std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(max_plaintext) + crypto::cipher::tag_size> encrypted_payload;
+
+    std::string plaintext(sizeof(control_header_v2) + payload.size(), '\0');
+    auto *header = reinterpret_cast<control_header_v2 *>(plaintext.data());
+    header->type = type;
+    header->payloadLength = static_cast<std::uint16_t>(payload.size());
+    std::ranges::copy(payload, reinterpret_cast<char *>(header->payload()));
+
+    auto encrypted = encode_control(session, plaintext, encrypted_payload);
+    if (encrypted.empty()) {
+      return -1;
+    }
+    return server->send(encrypted, session->control.peer, channel, flags);
+  }
+
+  /**
+   * @brief Send the cursor to one client: shapes it has not seen, then the position if it changed.
+   *
+   * Positions travel unreliably, so the last one of a burst is sent once more after it settles.
+   * The caller holds control_server_t::host_mutex.
+   *
+   * @param server Control server owning the session's peer.
+   * @param session Session to send to.
+   * @param state Cursor state in capture pixels.
+   * @param now Current time.
+   */
+  void send_cursor(control_server_t *server, session_t *session, const cursor::state_t &state, std::chrono::steady_clock::time_point now) {
+    constexpr auto settle_delay = 100ms;
+    auto &sent = session->control.cursor;
+
+    if (state.shape_id != 0 && !sent.shapes.contains(state.shape_id)) {
+      if (const auto shape = cursor::channel().shape(state.shape_id)) {
+        for (const auto &message : cursor::encode_shape(*shape, state.visible)) {
+          if (send_control_message(server, session, packetTypes[IDX_CURSOR_SHAPE], message, CTRL_CHANNEL_CURSOR_SHAPE, ENET_PACKET_FLAG_RELIABLE)) {
+            BOOST_LOG(warning) << "Couldn't send cursor shape "sv << state.shape_id;
+            return;
+          }
+        }
+        sent.shapes.insert(state.shape_id);
+      }
+    }
+
+    const auto previous_seq = sent.position ? sent.position->seq : 0;
+    const auto position = cursor::to_frame(state, session->config.monitor.width, session->config.monitor.height, previous_seq + 1);
+    const bool changed = !sent.position || position.visible != sent.position->visible || position.shape_id != sent.position->shape_id ||
+                         position.x != sent.position->x || position.y != sent.position->y || position.bitmap_scale != sent.position->bitmap_scale;
+    const bool resend = !changed && !sent.resent && now - sent.sent_at >= settle_delay;
+    if (!changed && !resend) {
+      return;
+    }
+
+    const auto message = cursor::encode_position(position);
+    if (send_control_message(server, session, packetTypes[IDX_CURSOR_POSITION], util::view(message), CTRL_CHANNEL_CURSOR_POSITION, 0)) {
+      return;
+    }
+    sent.position = position;
+    sent.resent = resend;
+    if (changed) {
+      sent.sent_at = now;
+    }
+  }
+
+  /**
+   * @brief Run the thread that sends cursor messages to clients that draw the host cursor.
+   *
+   * It wakes on every cursor change rather than riding the control thread's 150 ms wait.
+   *
+   * @param server Control server whose sessions receive the cursor.
+   */
+  void cursorBroadcastThread(control_server_t *server) {
+    platf::set_thread_name("stream::cursorBroadcast");
+    platf::adjust_thread_priority(platf::thread_priority_e::high);
+
+    auto shutdown_event = mail::man->event<bool>(mail::shutdown);
+    auto broadcast_shutdown_event = mail::man->event<bool>(mail::broadcast_shutdown);
+    std::uint64_t revision = 0;
+    while (!shutdown_event->peek() && !broadcast_shutdown_event->peek()) {
+      const auto snapshot = cursor::channel().wait(revision, 100ms);
+      revision = snapshot.revision;
+      const auto now = std::chrono::steady_clock::now();
+
+      std::scoped_lock host_lock {server->host_mutex};
+      auto lg = server->_sessions.lock();
+      for (auto *session : *server->_sessions) {
+        if (session->config.monitor.hostCursor && session->control.peer && session->state.load(std::memory_order_acquire) == session::state_e::RUNNING) {
+          send_cursor(server, session, snapshot.state, now);
+        }
+      }
+      server->flush();
+    }
+  }
+
+  /**
    * @brief Run the broadcast control-channel worker thread.
    *
    * @param server RTSP server instance handling the request.
@@ -1311,6 +1456,7 @@ namespace stream {
     auto shutdown_event = mail::man->event<bool>(mail::shutdown);
     auto broadcast_shutdown_event = mail::man->event<bool>(mail::broadcast_shutdown);
     while (!shutdown_event->peek() && !broadcast_shutdown_event->peek()) {
+      std::unique_lock host_lock {server->host_mutex};
       bool has_session_awaiting_peer = false;
 
       {
@@ -1379,7 +1525,7 @@ namespace stream {
         break;
       }
 
-      server->iterate(150ms);
+      server->iterate(host_lock, 150ms);
     }
 
     // Let all remaining connections know the server is shutting down
@@ -1394,6 +1540,7 @@ namespace stream {
     std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(sizeof(plaintext)) + crypto::cipher::tag_size>
       encrypted_payload;
 
+    std::scoped_lock host_lock {server->host_mutex};
     auto lg = server->_sessions.lock();
     for (auto pos = std::begin(*server->_sessions); pos != std::end(*server->_sessions); ++pos) {
       auto session = *pos;
@@ -2016,6 +2163,7 @@ namespace stream {
     ctx.video_thread = std::jthread {videoBroadcastThread, std::ref(ctx.video_sock)};
     ctx.audio_thread = std::jthread {audioBroadcastThread, std::ref(ctx.audio_sock)};
     ctx.control_thread = std::jthread {controlBroadcastThread, &ctx.control_server};
+    ctx.cursor_thread = std::jthread {cursorBroadcastThread, &ctx.control_server};
 
     ctx.recv_thread = std::jthread {recvThread, std::ref(ctx)};
 
@@ -2054,6 +2202,8 @@ namespace stream {
     ctx.audio_thread.join();
     BOOST_LOG(debug) << "Waiting for main control thread to end..."sv;
     ctx.control_thread.join();
+    BOOST_LOG(debug) << "Waiting for cursor thread to end..."sv;
+    ctx.cursor_thread.join();
     BOOST_LOG(debug) << "All broadcasting threads ended"sv;
 
     broadcast_shutdown_event->reset();

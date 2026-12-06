@@ -39,6 +39,8 @@ using asio::ip::udp;
 
 using namespace std::literals;
 
+static_assert(platf::platform_caps::host_cursor == LI_FF_HOST_CURSOR, "host_cursor must match moonlight-common-c's LI_FF_HOST_CURSOR");
+
 namespace rtsp_stream {
   /**
    * @brief Release msg resources.
@@ -925,7 +927,11 @@ namespace rtsp_stream {
     std::stringstream ss;
 
     // Tell the client about our supported features
-    ss << "a=x-ss-general.featureFlags:" << (uint32_t) platf::get_capabilities() << std::endl;
+    auto capabilities = platf::get_capabilities();
+    if (platf::host_cursor_supported()) {
+      capabilities |= platf::platform_caps::host_cursor;
+    }
+    ss << "a=x-ss-general.featureFlags:" << (uint32_t) capabilities << std::endl;
 
     // Always request new control stream encryption if the client supports it
     uint32_t encryption_flags_supported = SS_ENC_CONTROL_V2 | SS_ENC_AUDIO;
@@ -1209,6 +1215,13 @@ namespace rtsp_stream {
     } catch (std::out_of_range &) {
       respond(sock, session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
       return;
+    }
+
+    // Capture picks its cursor mode when the stream starts, so the client opts in here.
+    // Cursor shapes are screen content and only travel on an encrypted control stream.
+    config.monitor.hostCursor = (config.mlFeatureFlags & ML_FF_HOST_CURSOR) && config.controlProtocolType == 13 && platf::host_cursor_supported();
+    if (config.monitor.hostCursor) {
+      BOOST_LOG(info) << "Client draws the host cursor; capture leaves it out of the video"sv;
     }
 
     // When using stereo audio, the audio quality is (strangely) indicated by whether the Host field

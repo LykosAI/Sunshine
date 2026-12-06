@@ -1130,6 +1130,10 @@ namespace platf {
     }
   }
 
+  bool host_cursor_supported() {
+    return false;
+  }
+
   namespace source {
     /**
      * @brief Enumerates supported source options.
