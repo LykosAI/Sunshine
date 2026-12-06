@@ -225,34 +225,6 @@ namespace pipewire {
     }
 
     /**
-     * @brief Check and log whether the active session will require Sunshine to perform pacing.
-     *
-     * @param requested_framerate The framerate that we requested.
-     * @param requested_delay The delay corresponding to the requested framerate.
-     * @return True when Sunshine pacing is required.
-     */
-    bool is_pacing_required(AVRational requested_framerate, std::chrono::nanoseconds requested_delay) {
-      AVRational negotiated_rate =
-        {
-          static_cast<int32_t>(stream_data.format.info.raw.max_framerate.num),
-          static_cast<int32_t>(stream_data.format.info.raw.max_framerate.denom)
-      };
-      int rate_comparison = av_cmp_q(negotiated_rate, requested_framerate);
-      bool variable_rate = negotiated_rate.num == 0 && negotiated_rate.den == 1;
-      bool pacing_required = variable_rate || rate_comparison > 0;
-
-      if (!variable_rate && rate_comparison < 0) {
-        BOOST_LOG(warning)
-          << "[pipewire] Sunshine frame pacing: disabled (negotiated rate lower than requested rate)"sv;
-      } else {
-        BOOST_LOG(info) << "[pipewire] Sunshine frame pacing: "sv
-                        << (pacing_required ? std::format("enabled ({}ms)", std::chrono::duration<double, std::milli>(requested_delay).count()) : "disabled (event-driven capture)");
-      }
-
-      return pacing_required;
-    }
-
-    /**
      * @brief Set frame ready.
      *
      * @param ready Whether the PipeWire frame is ready for capture.
@@ -521,9 +493,12 @@ namespace pipewire {
       spa_pod_builder_add(b, SPA_FORMAT_VIDEO_format, SPA_POD_Id(format), 0);
       spa_pod_builder_add(b, SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(&sizes[0], &sizes[1], &sizes[2]), 0);
       if (negotiate_maxframerate_) {
-        // Always request variable rate (0, 1) for framerate when populating maxFramerate with default,min,max values
+        // Always request variable rate (0, 1) for framerate when populating maxFramerate with default,min,max values.
+        // A fixed rate prefers the compositor's highest maxFramerate: KWin paces screencasts to the negotiated
+        // maximum, and a maximum below the output's refresh rate arrives unevenly. Sunshine paces to the client.
+        auto preferred_max_framerate = target_framerate.num == 0 ? framerates[1] : framerates[2];
         spa_pod_builder_add(b, SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&framerates[1]), 0);
-        spa_pod_builder_add(b, SPA_FORMAT_VIDEO_maxFramerate, SPA_POD_CHOICE_RANGE_Fraction(&framerates[0], &framerates[1], &framerates[2]), 0);
+        spa_pod_builder_add(b, SPA_FORMAT_VIDEO_maxFramerate, SPA_POD_CHOICE_RANGE_Fraction(&preferred_max_framerate, &framerates[1], &framerates[2]), 0);
       } else {
         // Request target framerate (target_framerate) for framerate in fallback case
         spa_pod_builder_add(b, SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&framerates[0]), 0);
@@ -941,7 +916,7 @@ namespace pipewire {
      *
      * @param pull_free_image_cb Callback that provides an available image buffer.
      * @param img_out Captured PipeWire image returned to the streaming pipeline.
-     * @param timeout Maximum time to wait for the operation.
+     * @param timeout Maximum time to wait for the operation; zero checks for a ready frame once.
      * @param show_cursor Show cursor.
      * @return Capture status reported to the streaming pipeline.
      */
@@ -950,7 +925,7 @@ namespace pipewire {
       auto deadline = std::chrono::steady_clock::now() + timeout;
       int retries = 0;
 
-      while (std::chrono::steady_clock::now() < deadline) {
+      do {
         if (!wait_for_frame(deadline)) {
           return platf::capture_e::timeout;
         }
@@ -972,8 +947,30 @@ namespace pipewire {
 
         // No valid frame yet, or it was a duplicate
         retries++;
-      }
+      } while (std::chrono::steady_clock::now() < deadline);
       return platf::capture_e::timeout;
+    }
+
+    /**
+     * @brief Refill an image from the PipeWire buffer delivered last.
+     *
+     * A paced tick with no new frame repeats that buffer, so the stream keeps the client's rate.
+     * The image keeps the last frame's sequence, so encoders reuse their import of it.
+     *
+     * @param img Image pulled from the free pool.
+     * @return True when the buffer holds a usable frame.
+     */
+    bool refill_last_frame(platf::img_t *img) {
+      auto *img_egl = static_cast<egl::img_descriptor_t *>(img);
+      img_egl->reset();
+      pipewire.fill_img(img_egl);
+
+      const bool corrupted = img_egl->pw_flags.has_value() && (img_egl->pw_flags.value() & SPA_CHUNK_FLAG_CORRUPTED);
+      if ((img_egl->sd.fds[0] < 0 && img_egl->data == nullptr) || corrupted || sequence == 0) {
+        return false;
+      }
+      img_egl->sequence = sequence;
+      return true;
     }
 
     /**
@@ -1017,8 +1014,9 @@ namespace pipewire {
       }
       sleep_overshoot_logger.reset();
 
-      // Check if pacing is required
-      bool pacing_required = pipewire.is_pacing_required(target_framerate, delay);
+      // Every rate is paced on Sunshine's clock, as KMS capture is: a tick takes the newest frame, or repeats
+      // the last one when the compositor produced nothing new, so the client gets its rate whatever the content does.
+      BOOST_LOG(info) << "[pipewire] Sunshine frame pacing: "sv << std::chrono::duration<double, std::milli>(delay).count() << "ms"sv;
 
       while (true) {
         // Check if PipeWire signaled a dead stream
@@ -1032,13 +1030,10 @@ namespace pipewire {
           return platf::capture_e::reinit;
         }
 
-        // Use unpaced event driven capture when possible
-        if (pacing_required) {
-          platf::handle_pacing(next_frame, delay, sleep_overshoot_logger);
-        }
+        platf::handle_pacing(next_frame, delay, sleep_overshoot_logger);
 
         std::shared_ptr<platf::img_t> img_out;
-        switch (const auto status = snapshot(pull_free_image_cb, img_out, 1000ms, *cursor)) {
+        switch (const auto status = snapshot(pull_free_image_cb, img_out, 0ms, *cursor)) {
           case platf::capture_e::reinit:
           case platf::capture_e::error:
           case platf::capture_e::interrupted:
@@ -1050,6 +1045,13 @@ namespace pipewire {
               BOOST_LOG(debug) << "[pipewire] PipeWire: timeout -> shutdown pending -> interrupt nudge";
               pipewire.frame_cv().notify_all();
               return platf::capture_e::interrupted;
+            }
+            if (refill_last_frame(img_out.get())) {
+              if (!push_captured_image_cb(std::move(img_out), true)) {
+                BOOST_LOG(debug) << "[pipewire] PipeWire: repeat -> !push_captured_image_cb -> ok";
+                return platf::capture_e::ok;
+              }
+              break;
             }
             if (!push_captured_image_cb(std::move(img_out), false)) {
               BOOST_LOG(debug) << "[pipewire] PipeWire: timeout -> !push_captured_image_cb -> ok";
