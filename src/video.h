@@ -6,7 +6,10 @@
 
 // standard includes
 #include <chrono>
+#include <optional>
+#include <string>
 #include <string_view>
+#include <vector>
 
 // local includes
 #include "input.h"
@@ -745,6 +748,18 @@ namespace video {
    * @return 0 when a usable encoder is selected; nonzero when probing fails.
    */
   int probe_encoders();
+
+  /**
+   * @brief Find the display a configured `output_name` refers to.
+   *
+   * A name matching an entry wins. Otherwise a decimal `output_name` is an index into
+   * `display_names`, the way KMS users configure `output_name = 0`.
+   *
+   * @param display_names Display names from `platf::display_names()`.
+   * @param output_name Configured output name or index.
+   * @return Index into `display_names`, or empty when `output_name` names no display.
+   */
+  std::optional<std::size_t> find_display_index(const std::vector<std::string> &display_names, std::string_view output_name);
 
   // Several NTSC standard refresh rates are hardcoded here, because their
   // true rate requires a denominator of 1001. ffmpeg's av_d2q() would assume it could

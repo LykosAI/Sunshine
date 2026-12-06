@@ -19,6 +19,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 
 // lib includes
 #include <lizardbyte/common/env.h>
@@ -34,6 +35,7 @@
 // local includes
 #include "cuda.h"
 #include "graphics.h"
+#include "kwingrab.h"
 #include "pipewire.cpp"
 #include "src/platform/common.h"
 #include "src/video.h"
@@ -243,22 +245,15 @@ namespace kwin {
     }
   };
 
-  // Output parameters
-  /**
-   * @brief KWin screencast output name and geometry.
-   */
-  struct output_parameter_t {
-    std::string name;  ///< KWin output name.
-    int width = 0;  ///< Output width in pixels.
-    int height = 0;  ///< Output height in pixels.
-    int pos_x = 0;  ///< Output X position in the compositor layout.
-    int pos_y = 0;  ///< Output Y position in the compositor layout.
-    // order is needed to get a sorted output list and should be updated before sorting to have current values
-    /**
-     * @brief Order.
-     */
-    size_t order = SIZE_MAX;  // Use high number to keep monitors with uninitialized order value to the back
-  };
+  void sort_outputs(std::vector<std::shared_ptr<output_parameter_t>> &outputs, const std::vector<std::string> &kde_order) {
+    for (const auto &output : outputs) {
+      const auto it = std::ranges::find(kde_order, output->name);
+      output->order = static_cast<std::size_t>(it - kde_order.begin());
+    }
+    std::ranges::sort(outputs, [](const auto &a, const auto &b) {
+      return std::tie(a->order, a->pos_x, a->pos_y, a->name) < std::tie(b->order, b->pos_x, b->pos_y, b->name);
+    });
+  }
 
   /**
    * Wayland KDE ScreenCast session
@@ -350,16 +345,8 @@ namespace kwin {
      * @return List of strings with output names to pass to start()
      */
     std::vector<std::string> get_output_names() {
-      std::vector<std::shared_ptr<output_parameter_t>> sorted_outputs;
-      for (const auto &output_parameter : outputs | std::views::values) {
-        output_parameter->order = get_order_for_output_name(output_parameter->name);
-        sorted_outputs.emplace_back(output_parameter);
-      }
-      std::ranges::sort(sorted_outputs, [](const auto &a, const auto &b) {
-        return a->order < b->order || a->pos_x < b->pos_x || a->pos_y < b->pos_y;
-      });
       std::vector<std::string> output_names;
-      for (const auto &output_parameter : sorted_outputs) {
+      for (const auto &output_parameter : sorted_outputs()) {
         BOOST_LOG(info) << "[kwingrab] Found output: "sv << output_parameter->name << " order: "sv << output_parameter->order << " position: "sv << output_parameter->pos_x << "x"sv << output_parameter->pos_y << " resolution: "sv << output_parameter->width << "x"sv << output_parameter->height;
         output_names.emplace_back(output_parameter->name);
       }
@@ -391,20 +378,22 @@ namespace kwin {
         BOOST_LOG(error) << "[kwingrab] no wl_output found"sv;
         return -1;
       }
-      struct wl_output *output = nullptr;
-      if (!output_name.empty()) {
-        for (auto const &[output_, params_] : outputs) {
-          if (params_->name == output_name) {
-            output = output_;
-            out_params = params_;
-          }
-        }
+      // A name or index KWin doesn't know falls back to the first output in KDE's order.
+      const auto sorted = sorted_outputs();
+      std::vector<std::string> names;
+      for (const auto &output_parameter : sorted) {
+        names.emplace_back(output_parameter->name);
       }
-      // Fall back to first element from the map in case of error
-      if (!output || !out_params) {
-        const auto output_ = outputs.begin();
-        output = output_->first;
-        out_params = output_->second;
+      const auto index = video::find_display_index(names, output_name);
+      if (!index && !output_name.empty()) {
+        BOOST_LOG(warning) << "[kwingrab] No output matches '"sv << output_name << "', using "sv << sorted.front()->name;
+      }
+      out_params = sorted[index.value_or(0)];
+      struct wl_output *output = nullptr;
+      for (const auto &[output_, params_] : outputs) {
+        if (params_ == out_params) {
+          output = output_;
+        }
       }
 
       // Request a stream for the chosen output
@@ -499,14 +488,13 @@ namespace kwin {
       return 0;
     }
 
-    size_t get_order_for_output_name(const std::string_view &name) const {
-      for (size_t i = 0; i < output_order.size(); i++) {
-        if (output_order[i] == name) {
-          return i;
-        }
+    std::vector<std::shared_ptr<output_parameter_t>> sorted_outputs() const {
+      std::vector<std::shared_ptr<output_parameter_t>> sorted;
+      for (const auto &output_parameter : outputs | std::views::values) {
+        sorted.emplace_back(output_parameter);
       }
-      // If nothing matches return list size (to ensure highest order)
-      return output_order.size();
+      sort_outputs(sorted, output_order);
+      return sorted;
     }
 
     // Registry listener
