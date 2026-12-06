@@ -9,6 +9,7 @@ namespace {
   // Portal configuration constants
   constexpr uint32_t SOURCE_TYPE_MONITOR = 1;
   constexpr uint32_t CURSOR_MODE_EMBEDDED = 2;
+  constexpr uint32_t CURSOR_MODE_METADATA = 4;
 
   constexpr uint32_t PERSIST_FORGET = 0;
   constexpr uint32_t PERSIST_WHILE_RUNNING = 1;
@@ -343,6 +344,7 @@ namespace portal {
 
     std::vector<pipewire_streaminfo_t> pipewire_streams;  ///< Pipewire streams.
     int pipewire_fd;  ///< Pipewire fd.
+    uint32_t cursor_mode = CURSOR_MODE_EMBEDDED;  ///< Cursor mode requested from SelectSources.
 
   private:
     GDBusConnection *conn;
@@ -473,7 +475,7 @@ namespace portal {
       g_variant_builder_open(&builder, G_VARIANT_TYPE("a{sv}"));
       g_variant_builder_add(&builder, "{sv}", "handle_token", g_variant_new_string(request_token));
       g_variant_builder_add(&builder, "{sv}", "types", g_variant_new_uint32(SOURCE_TYPE_MONITOR));
-      g_variant_builder_add(&builder, "{sv}", "cursor_mode", g_variant_new_uint32(CURSOR_MODE_EMBEDDED));
+      g_variant_builder_add(&builder, "{sv}", "cursor_mode", g_variant_new_uint32(cursor_mode));
       g_variant_builder_add(&builder, "{sv}", "multiple", g_variant_new_boolean(TRUE));
       if (persist) {
         g_variant_builder_add(&builder, "{sv}", "persist_mode", g_variant_new_uint32(PERSIST_UNTIL_REVOKED));
@@ -712,6 +714,7 @@ namespace portal {
         BOOST_LOG(error) << "[portalgrab] Failed to connect to dbus. portal_t setup failed.";
         return -1;
       }
+      dbus.cursor_mode = host_cursor ? CURSOR_MODE_METADATA : CURSOR_MODE_EMBEDDED;
       if (dbus.connect_to_portal() < 0) {
         BOOST_LOG(error) << "[portalgrab] Failed to connect to portal. portal_t setup failed.";
         return -1;

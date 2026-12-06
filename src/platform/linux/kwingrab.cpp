@@ -381,10 +381,11 @@ namespace kwin {
     /**
      * @brief Request a screencast stream.
      * @param output_name Which wl_output to capture.
+     * @param pointer_mode How KWin delivers the cursor (embedded in frames or as metadata).
      * @return 0 on success, -1 on failure. On success, node_id and
      *         output width/height/x/y are populated.
      */
-    int start(const std::string_view &output_name) {
+    int start(const std::string_view &output_name, uint32_t pointer_mode) {
       // Try find correct output by name
       if (outputs.empty()) {
         BOOST_LOG(error) << "[kwingrab] no wl_output found"sv;
@@ -406,9 +407,9 @@ namespace kwin {
         out_params = output_->second;
       }
 
-      // Request a stream for the chosen output with embedded cursor
+      // Request a stream for the chosen output
       if (kde_screencast_v1_) {
-        kde_screencast_stream_v1_ = zkde_screencast_unstable_v1_stream_output(kde_screencast_v1_, output, ZKDE_SCREENCAST_UNSTABLE_V1_POINTER_EMBEDDED);
+        kde_screencast_stream_v1_ = zkde_screencast_unstable_v1_stream_output(kde_screencast_v1_, output, pointer_mode);
         zkde_screencast_stream_unstable_v1_add_listener(kde_screencast_stream_v1_, &stream_listener, this);
       } else {
         // No screencast protocol found. Output an error based on newly initialized permission file.
@@ -666,7 +667,8 @@ namespace kwin {
       if (screencast->init(true) < 0) {
         return -1;
       }
-      if (screencast->start(display_name) < 0) {
+      const auto pointer_mode = host_cursor ? ZKDE_SCREENCAST_UNSTABLE_V1_POINTER_METADATA : ZKDE_SCREENCAST_UNSTABLE_V1_POINTER_EMBEDDED;
+      if (screencast->start(display_name, pointer_mode) < 0) {
         return -1;
       }
       if (screencast->out_params) {

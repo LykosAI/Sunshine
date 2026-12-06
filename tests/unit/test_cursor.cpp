@@ -232,3 +232,36 @@ TEST(CursorChannelTest, OnlyChangesAdvanceTheRevision) {
   EXPECT_EQ(hidden.revision, 2);
   EXPECT_FALSE(hidden.state.visible);
 }
+
+TEST(CursorPixelTest, UnpremultipliesIntoBgra) {
+  // Two rows of one pixel each, 4 bytes of row padding: RGBA premultiplied, as KWin sends it
+  const std::vector<std::uint8_t> rgba {
+    100,
+    50,
+    0,
+    128,
+    0xEE,
+    0xEE,
+    0xEE,
+    0xEE,  // half-transparent orange
+    10,
+    20,
+    30,
+    255,
+    0xEE,
+    0xEE,
+    0xEE,
+    0xEE,  // opaque
+  };
+
+  const auto bgra = cursor::unpremultiply_to_bgra(rgba.data(), 1, 2, 8, {.r = 0, .g = 1, .b = 2, .a = 3});
+
+  const std::vector<std::uint8_t> expected {0, 100, 199, 128, 30, 20, 10, 255};
+  EXPECT_EQ(bgra, expected);
+}
+
+TEST(CursorPixelTest, TransparentPixelsAreZero) {
+  const std::vector<std::uint8_t> argb {0, 40, 50, 60};
+
+  EXPECT_EQ(cursor::unpremultiply_to_bgra(argb.data(), 1, 1, 4, {.r = 1, .g = 2, .b = 3, .a = 0}), (std::vector<std::uint8_t> {0, 0, 0, 0}));
+}

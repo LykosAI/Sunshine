@@ -35,6 +35,28 @@ namespace cursor {
   };
 
   /**
+   * @brief Byte offset of each channel within a 4-byte pixel.
+   */
+  struct pixel_layout_t {
+    std::uint8_t r;  ///< Offset of red.
+    std::uint8_t g;  ///< Offset of green.
+    std::uint8_t b;  ///< Offset of blue.
+    std::uint8_t a;  ///< Offset of alpha.
+  };
+
+  /**
+   * @brief Convert premultiplied-alpha pixels to shape_t's format (BGRA, straight alpha).
+   *
+   * @param pixels First row of the source bitmap.
+   * @param width Width in pixels.
+   * @param height Height in pixels.
+   * @param stride Bytes from one source row to the next.
+   * @param layout Channel order of the source pixels.
+   * @return width * height BGRA pixels with straight alpha.
+   */
+  std::vector<std::uint8_t> unpremultiply_to_bgra(const std::uint8_t *pixels, int width, int height, int stride, pixel_layout_t layout);
+
+  /**
    * @brief The cursor as the capture backend sees it, in the captured frame's pixels.
    */
   struct state_t {

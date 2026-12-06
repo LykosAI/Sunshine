@@ -1130,10 +1130,6 @@ namespace platf {
     }
   }
 
-  bool host_cursor_supported() {
-    return false;
-  }
-
   namespace source {
     /**
      * @brief Enumerates supported source options.
@@ -1291,6 +1287,41 @@ namespace platf {
     }
     last_render_device = current;
     return true;
+  }
+
+  bool host_cursor_supported() {
+    // display() takes the first available source in this order; only PipeWire capture reports the cursor.
+#ifdef SUNSHINE_BUILD_CUDA
+    if (sources[source::NVFBC]) {
+      return false;
+    }
+#endif
+#ifdef SUNSHINE_BUILD_WAYLAND
+    if (sources[source::WAYLAND]) {
+      return false;
+    }
+#endif
+#ifdef SUNSHINE_BUILD_DRM
+    if (sources[source::KMS]) {
+      return false;
+    }
+#endif
+#ifdef SUNSHINE_BUILD_X11
+    if (sources[source::X11]) {
+      return false;
+    }
+#endif
+#ifdef SUNSHINE_BUILD_PORTAL
+    if (sources[source::PORTAL]) {
+      return true;
+    }
+#endif
+#ifdef SUNSHINE_BUILD_KWIN
+    if (sources[source::KWIN]) {
+      return true;
+    }
+#endif
+    return false;
   }
 
   std::shared_ptr<display_t> display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config) {

@@ -17,6 +17,7 @@
 // local includes
 #include "cuda.h"
 #include "graphics.h"
+#include "src/cursor.h"
 #include "src/main.h"
 #include "src/platform/common.h"
 #include "src/video.h"
@@ -101,6 +102,8 @@ namespace pipewire {
     std::condition_variable frame_cv;  ///< Signals arrival or release of a PipeWire frame.
     size_t local_stride = 0;  ///< Local stride.
     bool frame_ready = false;  ///< Whether a PipeWire frame is ready to consume.
+    bool cursor_metadata = false;  ///< Whether buffers carry SPA_META_Cursor for cursor::channel().
+    cursor::state_t cursor_state;  ///< Cursor as of the last buffer, in capture pixels.
     // Two distinct memory pools
     std::vector<uint8_t> buffer_a;  ///< First staging buffer used for CPU-copy PipeWire frames.
     std::vector<uint8_t> buffer_b;  ///< Second staging buffer used for CPU-copy PipeWire frames.
@@ -490,6 +493,18 @@ namespace pipewire {
       negotiate_maxframerate_ = negotiate_maxframerate;
     }
 
+    /**
+     * @brief Request cursor metadata on the stream's buffers and publish it to cursor::channel().
+     *
+     * Takes effect for the next stream; the compositor's cursor mode must be Metadata.
+     *
+     * @param enabled Whether to request SPA_META_Cursor.
+     */
+    void set_cursor_metadata(bool enabled) {
+      stream_data.cursor_metadata = enabled;
+      stream_data.cursor_state = {};
+    }
+
   private:
     struct pw_thread_loop *loop;
     struct pw_context *context;
@@ -609,12 +624,89 @@ namespace pipewire {
       }
     }
 
+    /**
+     * @brief Register a cursor bitmap from SPA_META_Cursor with cursor::channel().
+     *
+     * Compositors send premultiplied alpha (KWin paints QImage::Format_RGBA8888_Premultiplied).
+     *
+     * @param bitmap Bitmap metadata following the cursor metadata.
+     * @param hotspot Hotspot within the bitmap.
+     * @return Shape id, or 0 when the bitmap is empty or in an unsupported format.
+     */
+    static std::uint32_t add_cursor_shape(const struct spa_meta_bitmap *bitmap, const struct spa_point &hotspot) {
+      constexpr std::uint32_t max_dimension = 512;
+      cursor::pixel_layout_t layout;
+      switch (bitmap->format) {
+        case SPA_VIDEO_FORMAT_RGBA:
+          layout = {.r = 0, .g = 1, .b = 2, .a = 3};
+          break;
+        case SPA_VIDEO_FORMAT_BGRA:
+          layout = {.r = 2, .g = 1, .b = 0, .a = 3};
+          break;
+        case SPA_VIDEO_FORMAT_ARGB:
+          layout = {.r = 1, .g = 2, .b = 3, .a = 0};
+          break;
+        case SPA_VIDEO_FORMAT_ABGR:
+          layout = {.r = 3, .g = 2, .b = 1, .a = 0};
+          break;
+        default:
+          return 0;
+      }
+      const auto width = bitmap->size.width;
+      const auto height = bitmap->size.height;
+      if (width == 0 || height == 0 || width > max_dimension || height > max_dimension || bitmap->stride < static_cast<int32_t>(width * 4)) {
+        return 0;
+      }
+
+      const auto *pixels = SPA_PTROFF(bitmap, bitmap->offset, const std::uint8_t);
+      auto bgra = cursor::unpremultiply_to_bgra(pixels, static_cast<int>(width), static_cast<int>(height), bitmap->stride, layout);
+      return cursor::channel().add_shape(static_cast<std::uint16_t>(width), static_cast<std::uint16_t>(height), static_cast<std::int16_t>(hotspot.x), static_cast<std::int16_t>(hotspot.y), std::move(bgra));
+    }
+
+    /**
+     * @brief Publish a buffer's SPA_META_Cursor to cursor::channel().
+     *
+     * @param d PipeWire listener data.
+     * @param buf Buffer that may carry cursor metadata.
+     */
+    static void read_cursor_metadata(stream_data_t *d, struct spa_buffer *buf) {
+      const auto *meta = static_cast<const struct spa_meta_cursor *>(spa_buffer_find_meta_data(buf, SPA_META_Cursor, sizeof(struct spa_meta_cursor)));
+      if (!meta) {
+        return;
+      }
+
+      auto &state = d->cursor_state;
+      // The compositor sets id 0 when the pointer is hidden or on another output, and leaves the rest stale.
+      state.visible = meta->id != 0 && meta->id != SPA_ID_INVALID;
+      if (state.visible) {
+        state.x = meta->position.x;
+        state.y = meta->position.y;
+        if (meta->bitmap_offset >= sizeof(struct spa_meta_cursor)) {
+          const auto *bitmap = SPA_PTROFF(meta, meta->bitmap_offset, const struct spa_meta_bitmap);
+          if (const auto shape_id = add_cursor_shape(bitmap, meta->hotspot)) {
+            state.shape_id = shape_id;
+          }
+        }
+      }
+      state.frame_width = static_cast<int>(d->format.info.raw.size.width);
+      state.frame_height = static_cast<int>(d->format.info.raw.size.height);
+      cursor::channel().publish(state);
+    }
+
     static void on_process(void *user_data) {
       const auto d = static_cast<struct stream_data_t *>(user_data);
       struct pw_buffer *b = nullptr;
 
-      // 1. Drain the queue: Always grab the most recent buffer
+      // 1. Drain the queue: Always grab the most recent buffer. Every buffer's cursor is read, since
+      //    a changed cursor bitmap rides on one buffer only, and cursor-only buffers carry no frame.
       while (struct pw_buffer *aux = pw_stream_dequeue_buffer(d->stream)) {
+        if (d->cursor_metadata) {
+          read_cursor_metadata(d, aux->buffer);
+        }
+        if (aux->buffer->n_datas > 0 && (aux->buffer->datas[0].chunk->flags & SPA_CHUNK_FLAG_CORRUPTED)) {
+          pw_stream_queue_buffer(d->stream, aux);
+          continue;
+        }
         if (b) {
           pw_stream_queue_buffer(d->stream, b);  // Return the older, unused buffer
         }
@@ -730,7 +822,7 @@ namespace pipewire {
 
       // Ack the buffer type and metadata
       std::array<uint8_t, SPA_POD_BUFFER_SIZE> buffer;
-      std::array<const struct spa_pod *, 3> params;
+      std::array<const struct spa_pod *, 4> params;
       int n_params = 0;
       struct spa_pod_builder pod_builder = SPA_POD_BUILDER_INIT(buffer.data(), buffer.size());
       auto buffer_param = static_cast<const struct spa_pod *>(spa_pod_builder_add_object(&pod_builder, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers, SPA_PARAM_BUFFERS_dataType, SPA_POD_Int(buffer_types)));
@@ -743,6 +835,14 @@ namespace pipewire {
       auto damage_param = static_cast<const struct spa_pod *>(spa_pod_builder_add_object(&pod_builder, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta, SPA_PARAM_META_type, SPA_POD_Id(SPA_META_VideoDamage), SPA_PARAM_META_size, SPA_POD_CHOICE_RANGE_Int(sizeof(struct spa_meta_region) * videoDamageRegionCount, sizeof(struct spa_meta_region) * 1, sizeof(struct spa_meta_region) * videoDamageRegionCount)));
       params[n_params] = damage_param;
       n_params++;
+      if (d->cursor_metadata) {
+        constexpr auto cursor_meta_size = [](int width, int height) {
+          return static_cast<int>(sizeof(struct spa_meta_cursor) + sizeof(struct spa_meta_bitmap) + width * height * 4);
+        };
+        auto cursor_param = static_cast<const struct spa_pod *>(spa_pod_builder_add_object(&pod_builder, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta, SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Cursor), SPA_PARAM_META_size, SPA_POD_CHOICE_RANGE_Int(cursor_meta_size(256, 256), cursor_meta_size(1, 1), cursor_meta_size(512, 512))));
+        params[n_params] = cursor_param;
+        n_params++;
+      }
 
       pw_stream_update_params(d->stream, params.data(), n_params);
     }
@@ -865,6 +965,12 @@ namespace pipewire {
       }
       this->target_framerate = fps;
       mem_type = hwdevice_type;
+      host_cursor = config.hostCursor;
+      pipewire.set_cursor_metadata(host_cursor);
+      if (host_cursor) {
+        // Clear what an earlier stream published; the first buffer brings the real state.
+        cursor::channel().publish({});
+      }
 
       if (get_dmabuf_modifiers() < 0) {
         return -1;
@@ -946,7 +1052,7 @@ namespace pipewire {
      * @return Capture status reported to the streaming pipeline.
      */
     platf::capture_e snapshot(const pull_free_image_cb_t &pull_free_image_cb, std::shared_ptr<platf::img_t> &img_out, std::chrono::milliseconds timeout, bool show_cursor) {
-      // FIXME: show_cursor is ignored
+      // FIXME: show_cursor is ignored. The compositor embeds the cursor unless the client draws it (host_cursor).
       auto deadline = std::chrono::steady_clock::now() + timeout;
       int retries = 0;
 
@@ -1407,6 +1513,8 @@ namespace pipewire {
     AVRational target_framerate;
 
   protected:
+    bool host_cursor = false;  ///< The client draws the cursor, so the compositor must send it as metadata.
+
     // Allow subclasses to access for pipewire requirements setup and stream dead checks
     pipewire_t pipewire;  ///< Pipewire.
     std::shared_ptr<shared_state_t> shared_state;  ///< Shared state.

@@ -38,6 +38,29 @@ namespace cursor {
     }
   }  // namespace
 
+  std::vector<std::uint8_t> unpremultiply_to_bgra(const std::uint8_t *pixels, int width, int height, int stride, pixel_layout_t layout) {
+    std::vector<std::uint8_t> result(static_cast<std::size_t>(width) * height * 4);
+    auto *out = result.data();
+    for (int y = 0; y < height; ++y) {
+      const auto *row = pixels + static_cast<std::ptrdiff_t>(y) * stride;
+      for (int x = 0; x < width; ++x, out += 4) {
+        const auto *pixel = row + x * 4;
+        const unsigned alpha = pixel[layout.a];
+        if (alpha == 0) {
+          continue;
+        }
+        const auto straight = [alpha](unsigned channel) {
+          return static_cast<std::uint8_t>(std::min(255u, (channel * 255 + alpha / 2) / alpha));
+        };
+        out[0] = straight(pixel[layout.b]);
+        out[1] = straight(pixel[layout.g]);
+        out[2] = straight(pixel[layout.r]);
+        out[3] = static_cast<std::uint8_t>(alpha);
+      }
+    }
+    return result;
+  }
+
   std::uint32_t channel_t::add_shape(std::uint16_t width, std::uint16_t height, std::int16_t hotspot_x, std::int16_t hotspot_y, std::vector<std::uint8_t> pixels) {
     const auto hash = hash_shape(width, height, hotspot_x, hotspot_y, pixels);
 
