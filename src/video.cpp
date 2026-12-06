@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <bitset>
+#include <charconv>
 #include <list>
 #include <thread>
 #include <utility>
@@ -1539,14 +1540,22 @@ namespace video {
 
       // The old display was removed, so we'll start back at the first display again
       BOOST_LOG(warning) << "Previous active display ["sv << current_display_name << "] is no longer present"sv;
-    } else {
-      for (int x = 0; x < display_names.size(); ++x) {
-        if (display_names[x] == output_name) {
-          current_display_index = x;
-          return;
-        }
-      }
+    } else if (const auto index = find_display_index(display_names, output_name)) {
+      current_display_index = static_cast<int>(*index);
     }
+  }
+
+  std::optional<std::size_t> find_display_index(const std::vector<std::string> &display_names, std::string_view output_name) {
+    if (const auto it = std::ranges::find(display_names, output_name); it != display_names.end()) {
+      return static_cast<std::size_t>(it - display_names.begin());
+    }
+
+    std::size_t index = 0;
+    const auto *const end = output_name.data() + output_name.size();
+    if (const auto [ptr, ec] = std::from_chars(output_name.data(), end, index); output_name.empty() || ec != std::errc {} || ptr != end || index >= display_names.size()) {
+      return std::nullopt;
+    }
+    return index;
   }
 
   /**

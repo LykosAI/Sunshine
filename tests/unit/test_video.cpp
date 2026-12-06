@@ -10,6 +10,7 @@
 #include <array>
 #include <limits>
 #include <optional>
+#include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -408,4 +409,25 @@ TEST(SoftwareEncoderConversion, Bgr0AndNv12) {
   fallback_nv12_img.height = h;
   fallback_nv12_img.row_pitch = w;
   EXPECT_EQ(device.convert(fallback_nv12_img), 0);
+}
+
+TEST(FindDisplayIndexTest, NameMatchWins) {
+  const std::vector<std::string> names {"DP-1", "2", "HDMI-A-1"};
+  EXPECT_EQ(video::find_display_index(names, "HDMI-A-1"), 2);
+  EXPECT_EQ(video::find_display_index(names, "2"), 1);
+}
+
+TEST(FindDisplayIndexTest, DecimalIsAnIndex) {
+  const std::vector<std::string> names {"DP-1", "DP-2", "HDMI-A-1"};
+  EXPECT_EQ(video::find_display_index(names, "0"), 0);
+  EXPECT_EQ(video::find_display_index(names, "2"), 2);
+}
+
+TEST(FindDisplayIndexTest, UnknownOrOutOfRangeIsEmpty) {
+  const std::vector<std::string> names {"DP-1", "DP-2"};
+  EXPECT_EQ(video::find_display_index(names, "2"), std::nullopt);
+  EXPECT_EQ(video::find_display_index(names, "-1"), std::nullopt);
+  EXPECT_EQ(video::find_display_index(names, "1x"), std::nullopt);
+  EXPECT_EQ(video::find_display_index(names, "HDMI-A-1"), std::nullopt);
+  EXPECT_EQ(video::find_display_index(names, ""), std::nullopt);
 }
