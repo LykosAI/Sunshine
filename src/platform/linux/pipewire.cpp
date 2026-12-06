@@ -626,11 +626,13 @@ namespace pipewire {
 
           d->local_stride = b->buffer->datas[0].chunk->stride;
           d->frame_ready = true;
+          // Held until the next frame, as on the DMA-BUF path: fill_img() reads its chunk and metadata,
+          // which the compositor rewrites once the buffer is back in its pool.
+          if (d->current_buffer) {
+            pw_stream_queue_buffer(d->stream, d->current_buffer);
+          }
           d->current_buffer = b;
         }
-
-        // Release the PW buffer immediately after copy
-        pw_stream_queue_buffer(d->stream, b);
       }
 
       d->frame_cv.notify_one();
