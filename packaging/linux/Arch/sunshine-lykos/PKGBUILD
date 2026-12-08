@@ -82,6 +82,9 @@ prepare() {
 }
 
 build() {
+  # The version comes from git; a global core.attributesFile can make clean files read as modified (.dirty).
+  export GIT_CONFIG_GLOBAL=/dev/null
+
   export CFLAGS="${CFLAGS/-Werror=format-security/}"
   export CXXFLAGS="${CXXFLAGS/-Werror=format-security/}"
 
