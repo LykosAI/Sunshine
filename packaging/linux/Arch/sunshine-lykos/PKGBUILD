@@ -96,10 +96,11 @@ build() {
     export NVCC_CCBIN="/usr/bin/g++-${_cuda_gcc_version}"
   fi
 
+  # Arch's libraries deprecate APIs before the fork rebases (OpenSSL 4.1's ASN1_STRING_length).
   cmake -S "$_srcname" -B build -Wno-dev \
     -D BUILD_DOCS=OFF \
     -D BUILD_TESTS=OFF \
-    -D BUILD_WERROR=ON \
+    -D BUILD_WERROR=OFF \
     -D CMAKE_BUILD_TYPE=Release \
     -D CMAKE_INSTALL_PREFIX=/usr \
     -D SUNSHINE_ASSETS_DIR="share/sunshine" \
