@@ -51,6 +51,7 @@ INPUT = ../README.md \
         performance_tuning.md \
         api.md \
         troubleshooting.md \
+        kwin_text_input.md \
         building.md \
         contributing.md \
         ../third-party/doxyconfig/docs/source_code.md \
