@@ -1,0 +1,132 @@
+# Maintainer: LykosAI
+# Builds the LykosAI Sunshine fork (branch lykos-integration) with NVENC through CUDA.
+# Based on packaging/linux/Arch/PKGBUILD.
+
+pkgname=sunshine-lykos
+_srcname=Sunshine
+pkgver=2026.914.233613.r0.g00000000
+pkgrel=1
+pkgdesc="Self-hosted game stream host for Moonlight (LykosAI fork)"
+arch=('x86_64')
+url=https://github.com/LykosAI/Sunshine
+license=('GPL-3.0-only')
+install=sunshine-lykos.install
+
+depends=(
+  'avahi'
+  'curl'
+  'gcc-libs'
+  'gtk3'
+  'hicolor-icon-theme'
+  'libayatana-appindicator'
+  'libcap'
+  'libdrm'
+  'libevdev'
+  'libmfx'
+  'libpipewire'
+  'libpulse'
+  'libva'
+  'libx11'
+  'libxcb'
+  'libxfixes'
+  'libxrandr'
+  'libxtst'
+  'miniupnpc'
+  'numactl'
+  'openssl'
+  'opus'
+  'qt6-base'
+  'qt6-svg'
+  'udev'
+  'vulkan-icd-loader'
+  'wayland'
+  'which'
+)
+
+makedepends=(
+  'appstream'
+  'appstream-glib'
+  'cmake'
+  'cuda'
+  'desktop-file-utils'
+  'gcc'
+  'git'
+  'make'
+  'nodejs'
+  'npm'
+  'python-jinja'
+  'shaderc'
+)
+
+optdepends=(
+  'cuda: NVENC encoding on NVIDIA GPUs'
+  'libva-mesa-driver: AMD GPU encoding support'
+)
+
+provides=('sunshine')
+conflicts=('sunshine' 'sunshine-bin')
+
+source=("$_srcname::git+https://github.com/LykosAI/Sunshine.git#branch=lykos-integration")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$_srcname"
+  local _tag
+  _tag="$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*')"
+  printf '%s.r%s.g%s' "${_tag#v}" "$(git rev-list --count "${_tag}..HEAD")" "$(git rev-parse --short=8 HEAD)"
+}
+
+prepare() {
+  cd "$_srcname"
+  git submodule update --recursive --init --depth 1
+}
+
+build() {
+  export CFLAGS="${CFLAGS/-Werror=format-security/}"
+  export CXXFLAGS="${CXXFLAGS/-Werror=format-security/}"
+
+  # A freshly installed cuda package has not put its variables in the environment yet.
+  export CUDA_PATH=/opt/cuda
+  local _cuda_gcc_version
+  _cuda_gcc_version="$(LC_ALL=C pacman -Qi cuda | grep -Pom1 '^Depends On\s*:.*\bgcc\K[0-9]+\b' || true)"
+  if [ -n "$_cuda_gcc_version" ]; then
+    export NVCC_CCBIN="/usr/bin/g++-${_cuda_gcc_version}"
+  fi
+
+  cmake -S "$_srcname" -B build -Wno-dev \
+    -D BUILD_DOCS=OFF \
+    -D BUILD_TESTS=OFF \
+    -D BUILD_WERROR=ON \
+    -D CMAKE_BUILD_TYPE=Release \
+    -D CMAKE_INSTALL_PREFIX=/usr \
+    -D SUNSHINE_ASSETS_DIR="share/sunshine" \
+    -D SUNSHINE_EXECUTABLE_PATH=/usr/bin/sunshine \
+    -D SUNSHINE_ENABLE_CUDA=ON \
+    -D CMAKE_CUDA_COMPILER=/opt/cuda/bin/nvcc \
+    -D SUNSHINE_ENABLE_DRM=ON \
+    -D SUNSHINE_ENABLE_KWIN=ON \
+    -D SUNSHINE_ENABLE_PORTAL=ON \
+    -D SUNSHINE_ENABLE_WAYLAND=ON \
+    -D SUNSHINE_ENABLE_X11=ON \
+    -D SUNSHINE_PUBLISHER_NAME='LykosAI' \
+    -D SUNSHINE_PUBLISHER_WEBSITE='https://github.com/LykosAI/Sunshine' \
+    -D SUNSHINE_PUBLISHER_ISSUE_URL='https://github.com/LykosAI/Sunshine/issues'
+
+  appstreamcli validate --no-net "build/dev.lizardbyte.app.Sunshine.metainfo.xml"
+  appstream-util validate "build/dev.lizardbyte.app.Sunshine.metainfo.xml"
+  desktop-file-validate "build/dev.lizardbyte.app.Sunshine.desktop"
+  desktop-file-validate "build/dev.lizardbyte.app.Sunshine.terminal.desktop"
+
+  cmake --build build
+}
+
+check() {
+  # --version still writes a log into the config directory; keep it inside $srcdir.
+  local _home="$srcdir/check-home"
+  mkdir -p "$_home"
+  env -u CONFIGURATION_DIRECTORY HOME="$_home" XDG_CONFIG_HOME="$_home/.config" ./build/sunshine --version
+}
+
+package() {
+  DESTDIR="$pkgdir" cmake --install build
+}
