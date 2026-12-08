@@ -53,6 +53,7 @@ INPUT = ../README.md \
         cursor-protocol.md \
         troubleshooting.md \
         building.md \
+        lykos_fork.md \
         contributing.md \
         ../third-party/doxyconfig/docs/source_code.md \
         ../src

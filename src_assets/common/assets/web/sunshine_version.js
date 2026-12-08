@@ -27,7 +27,8 @@ class SunshineVersion {
     if (v.indexOf("v") === 0) {
       v = v.substring(1);
     }
-    return v.split('.').map(Number);
+    // Compare the release part only: "2026.914.233613+lykos.1a2b3c4" is 2026.914.233613.
+    return v.split(/[-+]/)[0].split('.').map(Number);
   }
 
   isGreater(otherVersion) {
