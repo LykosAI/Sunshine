@@ -34,6 +34,7 @@
 // local includes
 #include "cuda.h"
 #include "graphics.h"
+#include "kwin_permission.h"
 #include "pipewire.cpp"
 #include "src/platform/common.h"
 #include "src/video.h"
@@ -41,208 +42,6 @@
 using namespace std::literals;
 
 namespace kwin {
-  /**
-   * KWin Wayland ScreenCast permissions
-   *
-   * To have access to zkde_screencast_unstable_v1 KWin checks for a .desktop file with
-   * X-KDE-Wayland-Interfaces=zkde_screencast_unstable_v1 and the current executable name
-   * in the Exec= parameter.
-   */
-  class screencast_permission_helper_t {
-  public:
-    /**
-     * @brief Check whether permission system deactivated.
-     *
-     * @return True when KWin reports that the permission system is disabled.
-     */
-    static bool is_permission_system_deactivated() {
-      return lizardbyte::common::get_env("KWIN_WAYLAND_NO_PERMISSION_CHECKS") == "1";
-    }
-
-    /**
-     * @brief Configure the KWin screencast session.
-     */
-    static void setup() {
-      if (initialized) {
-        return;
-      }
-      auto filenameprefix = std::format("{}.kwin", PROJECT_FQDN);
-      auto executablepath = get_executable_full_path();
-
-      // System: Check system XDG applications for permission (usually installed with Sunshine)
-      if (check_kwin_system_permissions(filenameprefix, executablepath)) {
-        create_file = false;
-        initialized = true;
-        return;
-      }
-
-      // If we do not have a system permission, check if we need a temporary permission via user's application directory
-      if (is_permission_system_deactivated()) {
-        BOOST_LOG(info) << "[kwingrab] No permission desktop file necessary. KWin permission system deactivated.";
-        create_file = false;
-        initialized = true;
-        return;
-      }
-
-      // User: Check and (if necessary) update user's XDG applications for permission
-      auto user_applications = get_xdg_user_applications_path();
-      if (user_applications.empty()) {
-        BOOST_LOG(error) << "[kwingrab] Failed to determine user application directory. Cannot continue with permission setup.";
-        return;
-      }
-      // Create non-existing application directory so we can write into it
-      if (!std::filesystem::exists(user_applications) && !std::filesystem::create_directories(user_applications)) {
-        // In case of failure log and return
-        BOOST_LOG(error) << "[kwingrab] Failed to create application directory. Cannot continue with permission setup.";
-        create_file = false;
-        initialized = true;
-        return;
-      }
-      auto user_filepathprefix = (std::filesystem::path(user_applications) / filenameprefix).string();
-      for (const auto &path : std::filesystem::directory_iterator(user_applications)) {
-        // List existing files for prefix and check if they contain this executable or remove them
-        const auto entry = path.path().string();
-        if (entry.starts_with(user_filepathprefix)) {
-          auto entry_executablepath = get_executable_from_desktop_file(entry);
-          if (!entry_executablepath.empty() && entry_executablepath == executablepath) {
-            // This entry is exactly the one we need
-            BOOST_LOG(debug) << "[kwingrab] Ignoring current temporary KWin wayland permission file: "sv << entry;
-            create_file = false;
-            continue;
-          }
-          if (!entry_executablepath.empty() && std::filesystem::exists(entry_executablepath)) {
-            // This entry is for another sunshine executable that still exists
-            BOOST_LOG(debug) << "[kwingrab] Ignoring other valid temporary KWin wayland permission file: "sv << entry;
-            continue;
-          }
-          if (std::filesystem::remove(path)) {
-            BOOST_LOG(info) << "[kwingrab] Removed stale temporary KWin wayland permission file: "sv << entry << " executable: "sv << entry_executablepath;
-          } else {
-            BOOST_LOG(warning) << "[kwingrab] Failed to remove stale temporary KWin wayland permission file: "sv << entry << " executable: "sv << entry_executablepath;
-          }
-        }
-      }
-      if (create_file) {
-        // Generate a unique file identifier based on current unixtime
-        auto user_filepathidentifier = std::chrono::system_clock::now().time_since_epoch() / std::chrono::milliseconds(1);
-        auto user_filepath = std::format("{}{}.desktop", user_filepathprefix, user_filepathidentifier);
-        // Write new file if necessary
-        std::ofstream filestream(user_filepath);
-        if (filestream.is_open()) {
-          filestream << "[Desktop Entry]" << std::endl
-                     << "Exec=" << executablepath << std::endl
-                     << "X-KDE-Wayland-Interfaces=zkde_screencast_unstable_v1" << std::endl
-                     << "Type=Application" << std::endl
-                     << "Name="sv << PROJECT_FQDN << "-kwin-wayland-permission" << std::endl
-                     << "Comment=Sunshine KWin screencast permission" << std::endl
-                     << "NoDisplay=true" << std::endl;
-          filestream.close();
-          // Give KWin time to catch up to the new desktop file
-          BOOST_LOG(info) << "[kwingrab] Created temporary KWin wayland permission file: "sv << user_filepath << " - Waiting 3 seconds for KDE to pick up new file.";
-          std::this_thread::sleep_for(std::chrono::milliseconds(3000));
-        } else {
-          BOOST_LOG(warning) << "[kwingrab] Failed to open temporary KWin wayland permission file: "sv << user_filepath;
-        }
-      }
-
-      initialized = true;
-    }
-
-    /**
-     * @brief Check whether newly initialized.
-     *
-     * @return True when KWin was initialized during this check.
-     */
-    static bool is_newly_initialized() {
-      return create_file;
-    }
-
-  private:
-    static inline bool initialized = false;
-    static inline bool create_file = true;
-
-    static std::filesystem::path get_home_dir() {
-      // Check HOME environment variable
-      if (std::string homedir = lizardbyte::common::get_env("HOME"); !homedir.empty()) {
-        return homedir;
-      }
-      // Fall back to home directory from NSS passwd
-      // Note: This should be thread-safe as we're always accessing the same entry for Sunshine
-      return getpwuid(geteuid())->pw_dir;
-    }
-
-    static std::filesystem::path get_xdg_user_applications_path() {
-      // Follow the XDG base directory specification for user data home:
-      // https://specifications.freedesktop.org/basedir-spec/basedir-spec-latest.html
-      std::filesystem::path xdg_data_home;
-      if (std::string dir = lizardbyte::common::get_env("XDG_DATA_HOME"); !dir.empty()) {
-        xdg_data_home = std::filesystem::path(dir);
-      } else {
-        const auto homedir = get_home_dir();
-        if (homedir.empty()) {
-          return "";
-        }
-        xdg_data_home = std::filesystem::path(homedir) / ".local"sv / "share"sv;
-      }
-      return xdg_data_home / "applications";
-    }
-
-    static std::string get_executable_full_path() {
-      // Adapted from https://linuxvox.com/blog/how-do-i-find-the-location-of-the-executable-in-c/
-      constexpr auto path_len = PATH_MAX;  // PATH_MAX is defined in limits.h (e.g., 4096 on Linux)
-      auto path_exe = std::make_unique<char[]>(path_len);
-      // Read the symlink /proc/self/exe into path_exe
-      const ssize_t len = readlink("/proc/self/exe", &path_exe[0], path_len - 1);
-      if (len == -1) {
-        return "";
-      }
-      // Return path_exe as a proper std::string with len returned by readlink
-      return std::string(path_exe.get(), len);
-    }
-
-    static std::string get_executable_from_desktop_file(const std::string &path) {
-      if (std::ifstream file(path); file.is_open()) {
-        std::string line;
-        while (std::getline(file, line)) {
-          if (line.starts_with("Exec=") && line.length() > 5) {
-            return line.substr(5);
-          }
-        }
-      }
-      return "";
-    }
-
-    static bool check_kwin_system_permissions(const std::string_view &filenameprefix, const std::string_view &executablepath) {
-      // Find data dirs to check from XDG_DATA_DIRS
-      std::vector<std::string> xdg_data_dirs;
-      if (const std::string e = lizardbyte::common::get_env("XDG_DATA_DIRS"); !e.empty()) {
-        std::stringstream ss(e);
-        std::string item;
-
-        while (getline(ss, item, ':')) {  // : is likely valid for all OSes supported, if a constant is available it should be used instead
-          xdg_data_dirs.push_back(item);
-        }
-      }
-      // Use defaults from https://specifications.freedesktop.org/basedir/latest/ if ENV var was empty
-      if (xdg_data_dirs.empty()) {
-        xdg_data_dirs.emplace_back("/usr/local/share/");
-        xdg_data_dirs.emplace_back("/usr/share/");
-      }
-      // Check for ${filenameprefix}.desktop in each directory
-      for (auto const &dir : xdg_data_dirs) {
-        std::string filename = std::format("{0}{1}applications{1}{2}.desktop", dir, boost::filesystem::path::preferred_separator, filenameprefix);
-        if (std::filesystem::exists(filename)) {
-          auto file_executablepath = get_executable_from_desktop_file(filename);
-          if (file_executablepath == executablepath) {
-            BOOST_LOG(info) << "[kwingrab] Found matching system KWin desktop permission file: "sv << filename;
-            return true;
-          }
-        }
-      }
-      return false;
-    }
-  };
-
   // Output parameters
   /**
    * @brief KWin screencast output name and geometry.
@@ -320,7 +119,7 @@ namespace kwin {
     int init(const bool setup_permissions = true) {
       if (setup_permissions) {
         // Try to set up permissions for zkde_screencast_unstable_v1
-        screencast_permission_helper_t::setup();
+        wayland_permission_t::setup();
       }
 
       std::string wl_name;
@@ -412,7 +211,7 @@ namespace kwin {
         zkde_screencast_stream_unstable_v1_add_listener(kde_screencast_stream_v1_, &stream_listener, this);
       } else {
         // No screencast protocol found. Output an error based on newly initialized permission file.
-        if (screencast_permission_helper_t::is_newly_initialized()) {
+        if (wayland_permission_t::is_newly_initialized()) {
           BOOST_LOG(error) << "[kwingrab] zkde_screencast_unstable_v1 not found in registry. "sv
                               "A new permission desktop file was automatically created but might now have been recognized yet. "sv
                               "Try restarting sunshine or set KWIN_WAYLAND_NO_PERMISSION_CHECKS=1 to fully disable permission checks."sv;

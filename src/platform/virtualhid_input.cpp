@@ -23,6 +23,10 @@
 #include "src/logging.h"
 #include "virtualhid_input.h"
 
+#ifdef SUNSHINE_BUILD_WAYLAND
+  #include "src/platform/linux/input/kwin_text_input.h"
+#endif
+
 using namespace std::literals;
 
 namespace platf::virtualhid {
@@ -1002,6 +1006,9 @@ namespace platf {
    */
   struct input_raw_t {
     virtualhid::input_context_t virtualhid;  ///< libvirtualhid input context.
+#ifdef SUNSHINE_BUILD_WAYLAND
+    kwin::text_input_t kwin_text;  ///< Types text events when KWin offers keysym input.
+#endif
   };
 
   namespace {
@@ -1069,6 +1076,11 @@ namespace platf {
   }
 
   void unicode(input_t &input, const char *utf8, int size) {
+#ifdef SUNSHINE_BUILD_WAYLAND
+    if (utf8 && size > 0 && input->kwin_text.type({utf8, static_cast<std::size_t>(size)})) {
+      return;
+    }
+#endif
     virtualhid::unicode(virtualhid::get_input_context(input), utf8, size);
   }
 
