@@ -4,6 +4,7 @@
  */
 
 // test includes
+#include "../enet_loopback.h"
 #include "../tests_common.h"
 
 // local includes
@@ -199,4 +200,50 @@ TEST_F(BindAddressTest, LinkLocalAddresses) {
 TEST_F(BindAddressTest, WildcardAddressFunction) {
   ASSERT_EQ(net::af_to_any_address_string(net::af_e::IPV4), "0.0.0.0");
   ASSERT_EQ(net::af_to_any_address_string(net::af_e::BOTH), "::");
+}
+
+namespace {
+  /**
+   * @brief Service the server, sampling its peer before every call, until it reports a disconnect.
+   *
+   * @return The sample taken before the call that reported it, and the ENet time just after.
+   */
+  std::pair<net::peer_stats_t, enet_uint32> sample_until_disconnect(enet_loopback_t &link) {
+    const auto deadline = std::chrono::steady_clock::now() + enet_loopback_t::hang_guard;
+    while (std::chrono::steady_clock::now() < deadline) {
+      const auto before = net::peer_stats_t::sample(*link.server_peer, enet_time_get());
+      ENetEvent event;
+      if (enet_host_service(link.server, &event, 0) > 0 && event.type == ENET_EVENT_TYPE_DISCONNECT) {
+        return {before, enet_time_get()};
+      }
+      enet_uint32 condition = ENET_SOCKET_WAIT_RECEIVE;
+      enet_socket_wait(link.server->socket, &condition, 1);
+    }
+    ADD_FAILURE() << "the server never reported a disconnect";
+    return {};
+  }
+}  // namespace
+
+TEST(PeerStatsTest, EnetTimeoutReadsAsTimedOut) {
+  enet_loopback_t link;
+  enet_peer_timeout(link.server_peer, 2, 200, 200);
+  const std::string data = "never acknowledged";
+  enet_peer_send(link.server_peer, 0, enet_packet_create(data.data(), data.size(), ENET_PACKET_FLAG_RELIABLE));
+
+  // The client is never serviced again, so nothing is acknowledged.
+  const auto [before, now] = sample_until_disconnect(link);
+
+  EXPECT_TRUE(before.timed_out(now));
+  EXPECT_NE(before.unacknowledged_since, 0u);
+}
+
+TEST(PeerStatsTest, ClientDisconnectDoesNotReadAsTimedOut) {
+  enet_loopback_t link;
+  enet_peer_timeout(link.server_peer, 2, 200, 200);
+  enet_peer_disconnect_now(link.client_peer, 0);
+
+  const auto [before, now] = sample_until_disconnect(link);
+
+  EXPECT_FALSE(before.timed_out(now));
+  EXPECT_NE(before.last_receive_time, 0u);
 }

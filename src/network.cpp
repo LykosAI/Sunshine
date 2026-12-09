@@ -6,6 +6,9 @@
 #include <algorithm>
 #include <sstream>
 
+// lib includes
+#include <enet/time.h>
+
 // local includes
 #include "config.h"
 #include "logging.h"
@@ -252,6 +255,44 @@ namespace net {
     }
 
     return mapped_port;
+  }
+
+  peer_stats_t peer_stats_t::sample(const ENetPeer &peer, enet_uint32 now) {
+    return {
+      .sampled_at = now,
+      .round_trip_time = peer.roundTripTime,
+      .round_trip_time_variance = peer.roundTripTimeVariance,
+      .last_receive_time = peer.lastReceiveTime,
+      .unacknowledged_since = peer.earliestTimeout,
+      .reliable_in_transit = peer.reliableDataInTransit,
+      .packets_lost = peer.packetsLost,
+      .packet_loss = peer.packetLoss,
+      .packet_throttle = peer.packetThrottle,
+      .window_size = peer.windowSize,
+      .mtu = peer.mtu,
+      .timeout_minimum = peer.timeoutMinimum,
+    };
+  }
+
+  bool peer_stats_t::timed_out(enet_uint32 now) const {
+    return unacknowledged_since != 0 && ENET_TIME_DIFFERENCE(now, unacknowledged_since) >= timeout_minimum;
+  }
+
+  std::string peer_stats_t::to_string(enet_uint32 now) const {
+    std::ostringstream out;
+    out << "rtt "sv << round_trip_time << "±"sv << round_trip_time_variance << " ms, last receive "sv;
+    if (last_receive_time == 0) {
+      out << "never"sv;
+    } else {
+      out << ENET_TIME_DIFFERENCE(now, last_receive_time) << " ms ago"sv;
+    }
+    if (unacknowledged_since != 0) {
+      out << ", ack overdue for "sv << ENET_TIME_DIFFERENCE(now, unacknowledged_since) << " ms"sv;
+    }
+    out << ", reliable in transit "sv << reliable_in_transit << " B, lost "sv << packets_lost << " ("sv
+        << packet_loss * 100 / ENET_PEER_PACKET_LOSS_SCALE << "%), throttle "sv << packet_throttle << '/'
+        << ENET_PEER_PACKET_THROTTLE_SCALE << ", window "sv << window_size << " B, mtu "sv << mtu;
+    return out.str();
   }
 
   /**
