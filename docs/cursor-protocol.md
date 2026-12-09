@@ -59,8 +59,11 @@ Foundation Sunshine uses for its local cursor, with the field it reserved define
 Pixel format 0 is 4 bytes per pixel in B, G, R, A order with straight (not premultiplied) alpha, rows
 top to bottom with no padding. Read as a little-endian `u32`, a pixel is `0xAARRGGBB`.
 
-A shape larger than one message is split into chunks with increasing `offset`, sent back to back. A
-chunk at offset 0 starts a shape; the shape is complete when the chunks add up to `total_size`.
+A shape larger than one message is split into chunks with increasing `offset`, consecutive on the
+channel. A chunk at offset 0 starts a shape; the shape is complete when the chunks add up to
+`total_size`. The host paces chunks to the client's acknowledgements so they never fill the ENet
+reliable window ahead of other control messages, so a position can name a shape whose chunks are
+still arriving.
 
 The bitmap is in the host's capture pixels, so it is as large as the cursor would be in the
 uncompressed capture. The position message carries the scale to the video.

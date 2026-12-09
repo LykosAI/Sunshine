@@ -5,8 +5,10 @@
 
 // standard includes
 #include <cstring>
+#include <format>
 #include <fstream>
 #include <future>
+#include <limits>
 #include <optional>
 #include <queue>
 #include <unordered_set>
@@ -24,6 +26,7 @@ extern "C" {
 }
 
 // local includes
+#include "bulk_sender.h"
 #include "config.h"
 #include "cursor.h"
 #include "display_device.h"
@@ -89,6 +92,10 @@ using asio::ip::udp;
 using namespace std::literals;
 
 namespace stream {
+
+  constexpr enet_uint32 peer_timeout_limit = 2;  ///< ENet timeout limit; also caps resend backoff at twice the RTT.
+  constexpr enet_uint32 peer_timeout_ms = 10000;  ///< Control peer timeout, as moonlight-common-c sets on its side.
+  constexpr auto link_log_interval = 2s;  ///< Interval of the debug line describing each control link.
 
   /**
    * @brief Enumerates supported socket options.
@@ -415,6 +422,19 @@ namespace stream {
     void iterate(std::unique_lock<std::mutex> &host_lock, std::chrono::milliseconds timeout);
 
     /**
+     * @brief Record each connected session's link state.
+     *
+     * Called before every service call: ENet resets a peer before it reports the disconnect, so this is the
+     * last state a disconnect can be explained by.
+     */
+    void sample_links();
+
+    /**
+     * @brief Hand each connected session's queued bulk messages to ENet while they fit.
+     */
+    void pump_bulk();
+
+    /**
      * @brief Call the handler for a given control stream message.
      * @param type The message type.
      * @param session The session the message was received on.
@@ -508,6 +528,35 @@ namespace stream {
   };
 
   /**
+   * @brief A control link's state at one moment, for diagnostics.
+   */
+  struct link_stats_t {
+    net::peer_stats_t peer;  ///< ENet's view of the peer.
+    std::size_t bulk_in_flight = 0;  ///< Bulk bytes handed to ENet and not yet acknowledged.
+    std::size_t bulk_queued_bytes = 0;  ///< Bulk bytes not yet handed to ENet.
+    std::size_t bulk_queued_messages = 0;  ///< Bulk messages not yet handed to ENet.
+
+    /**
+     * @brief Read a session's link state.
+     *
+     * @param session Session with a connected peer.
+     * @param now Current ENet time.
+     * @return The sample.
+     */
+    static link_stats_t sample(const session_t &session, enet_uint32 now);
+
+    /**
+     * @brief Describe the sample on one log line, with ages measured to `now`.
+     *
+     * @param now Current ENet time.
+     * @return Human-readable description.
+     */
+    std::string to_string(enet_uint32 now) const {
+      return std::format("{}; bulk {} B in flight, {} B queued in {} messages", peer.to_string(now), bulk_in_flight, bulk_queued_bytes, bulk_queued_messages);
+    }
+  };
+
+  /**
    * @brief Runtime state for one audio/video streaming session.
    */
   struct session_t {
@@ -579,6 +628,11 @@ namespace stream {
         std::chrono::steady_clock::time_point sent_at;  ///< When the position last changed.
         bool resent = false;  ///< Whether the last position was sent again after it settled.
       } cursor;  ///< Cursor messages sent to a client that draws the host cursor.
+
+      bulk::sender_t bulk;  ///< Large reliable messages, paced to the peer's reliable window.
+      link_stats_t link;  ///< The control link's state before the latest ENet service call.
+      std::chrono::steady_clock::time_point connected_at;  ///< When the peer connected.
+      std::chrono::steady_clock::time_point link_logged_at;  ///< When the periodic link line was last logged.
     } control;  ///< Runtime state for the encrypted GameStream control channel.
 
     std::uint32_t launch_session_id;  ///< RTSP launch-session ID associated with this stream.
@@ -646,6 +700,92 @@ namespace stream {
     packet->seq = util::endian::little(seq);
 
     return std::string_view {(char *) tagged_cipher.data(), packet_length + sizeof(control_encrypted_t) - sizeof(control_encrypted_t::seq)};
+  }
+
+  /**
+   * @brief Frame and encrypt one control message with a payload of any size.
+   *
+   * The caller holds control_server_t::host_mutex.
+   *
+   * @param session Session whose control cipher and sequence number to use.
+   * @param type Control message type.
+   * @param payload Message payload after the control header.
+   * @return Wire bytes, valid until the next call on this thread; empty if encryption failed.
+   */
+  std::string_view encode_control_message(session_t *session, std::uint16_t type, std::string_view payload) {
+    constexpr std::size_t max_plaintext = sizeof(control_header_v2) + std::numeric_limits<std::uint16_t>::max();
+    thread_local std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(max_plaintext) + crypto::cipher::tag_size> encrypted_payload;
+    thread_local std::string plaintext;
+
+    plaintext.assign(sizeof(control_header_v2) + payload.size(), '\0');
+    auto *header = reinterpret_cast<control_header_v2 *>(plaintext.data());
+    header->type = type;
+    header->payloadLength = static_cast<std::uint16_t>(payload.size());
+    std::ranges::copy(payload, reinterpret_cast<char *>(header->payload()));
+
+    return encode_control(session, plaintext, encrypted_payload);
+  }
+
+  /**
+   * @brief Encrypt and send one control message with a payload of any size.
+   *
+   * The caller holds control_server_t::host_mutex.
+   *
+   * @param server Control server owning the session's peer.
+   * @param session Session to send to.
+   * @param type Control message type.
+   * @param payload Message payload after the control header.
+   * @param channel ENet channel.
+   * @param flags ENet packet flags; 0 sends unreliably.
+   * @return 0 on success.
+   */
+  int send_control_message(control_server_t *server, session_t *session, std::uint16_t type, std::string_view payload, enet_uint8 channel, enet_uint32 flags) {
+    auto encrypted = encode_control_message(session, type, payload);
+    if (encrypted.empty()) {
+      return -1;
+    }
+    return server->send(encrypted, session->control.peer, channel, flags);
+  }
+
+  /**
+   * @brief Hand a session's queued bulk messages to ENet while they fit.
+   *
+   * The caller holds control_server_t::host_mutex.
+   *
+   * @param session Session with a connected peer.
+   */
+  void pump_bulk(session_t *session) {
+    auto &bulk = session->control.bulk;
+    if (bulk.queued_messages() == 0) {
+      return;
+    }
+
+    const auto encode = [session](const bulk::message_t &message) {
+      return encode_control_message(session, message.type, message.payload);
+    };
+    if (bulk.pump(session->control.peer, encode)) {
+      BOOST_LOG(warning) << "Couldn't send bulk control data; dropped the rest of the queue"sv;
+    }
+  }
+
+  /**
+   * @brief Milliseconds since the peer connected.
+   *
+   * @param session Session with a connected peer.
+   * @return Session age.
+   */
+  std::int64_t connected_ms(const session_t &session) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - session.control.connected_at).count();
+  }
+
+  link_stats_t link_stats_t::sample(const session_t &session, enet_uint32 now) {
+    const auto &bulk = session.control.bulk;
+    return {
+      .peer = net::peer_stats_t::sample(*session.control.peer, now),
+      .bulk_in_flight = bulk.in_flight(),
+      .bulk_queued_bytes = bulk.queued_bytes(),
+      .bulk_queued_messages = bulk.queued_messages(),
+    };
   }
 
   /**
@@ -778,14 +918,34 @@ namespace stream {
     }
   }
 
+  void control_server_t::sample_links() {
+    const auto now = enet_time_get();
+    auto lg = _peer_to_session.lock();
+    for (const auto &[peer, session] : *_peer_to_session) {
+      session->control.link = link_stats_t::sample(*session, now);
+    }
+  }
+
+  void control_server_t::pump_bulk() {
+    auto lg = _peer_to_session.lock();
+    for (const auto &[peer, session] : *_peer_to_session) {
+      stream::pump_bulk(session);
+    }
+  }
+
   void control_server_t::iterate(std::unique_lock<std::mutex> &host_lock, std::chrono::milliseconds timeout) {
     ENetEvent event;
+    sample_links();
     auto res = enet_host_service(_host.get(), &event, 0);
     if (res == 0) {
+      // Acks the call above handled may have made room for bulk data.
+      pump_bulk();
+      flush();
       host_lock.unlock();
       enet_uint32 condition = ENET_SOCKET_WAIT_RECEIVE;
       enet_socket_wait(_host->socket, &condition, (enet_uint32) timeout.count());
       host_lock.lock();
+      sample_links();
       res = enet_host_service(_host.get(), &event, 0);
     }
 
@@ -811,10 +971,22 @@ namespace stream {
           }
           break;
         case ENET_EVENT_TYPE_CONNECT:
+          // The default 5 s minimum would drop a peer the client still waits on for 10 s.
+          enet_peer_timeout(event.peer, peer_timeout_limit, peer_timeout_ms, peer_timeout_ms);
+          session->control.connected_at = std::chrono::steady_clock::now();
           BOOST_LOG(info) << "CLIENT CONNECTED"sv;
           break;
         case ENET_EVENT_TYPE_DISCONNECT:
-          BOOST_LOG(info) << "CLIENT DISCONNECTED"sv;
+          {
+            const auto now = enet_time_get();
+            const auto &link = session->control.link;
+            if (link.peer.timed_out(now)) {
+              BOOST_LOG(warning) << "CLIENT DISCONNECTED: control stream timed out, "sv << connected_ms(*session) << " ms after connect: "sv << link.to_string(now);
+            } else {
+              BOOST_LOG(info) << "CLIENT DISCONNECTED: data "sv << event.data << ", "sv << connected_ms(*session) << " ms after connect: "sv
+                              << link.to_string(now);
+            }
+          }
           // No more clients to send video data to ^_^
           if (session->state == session::state_e::RUNNING) {
             session::stop(*session);
@@ -1195,36 +1367,6 @@ namespace stream {
   }
 
   /**
-   * @brief Encrypt and send one control message with a payload of any size.
-   *
-   * The caller holds control_server_t::host_mutex.
-   *
-   * @param server Control server owning the session's peer.
-   * @param session Session to send to.
-   * @param type Control message type.
-   * @param payload Message payload after the control header.
-   * @param channel ENet channel.
-   * @param flags ENet packet flags; 0 sends unreliably.
-   * @return 0 on success.
-   */
-  int send_control_message(control_server_t *server, session_t *session, std::uint16_t type, std::string_view payload, enet_uint8 channel, enet_uint32 flags) {
-    constexpr std::size_t max_plaintext = sizeof(control_header_v2) + cursor::shape_header_size + cursor::max_shape_chunk;
-    thread_local std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(max_plaintext) + crypto::cipher::tag_size> encrypted_payload;
-
-    std::string plaintext(sizeof(control_header_v2) + payload.size(), '\0');
-    auto *header = reinterpret_cast<control_header_v2 *>(plaintext.data());
-    header->type = type;
-    header->payloadLength = static_cast<std::uint16_t>(payload.size());
-    std::ranges::copy(payload, reinterpret_cast<char *>(header->payload()));
-
-    auto encrypted = encode_control(session, plaintext, encrypted_payload);
-    if (encrypted.empty()) {
-      return -1;
-    }
-    return server->send(encrypted, session->control.peer, channel, flags);
-  }
-
-  /**
    * @brief Send the cursor to one client: shapes it has not seen, then the position if it changed.
    *
    * Positions travel unreliably, so the last one of a burst is sent once more after it settles.
@@ -1241,11 +1383,11 @@ namespace stream {
 
     if (state.shape_id != 0 && !sent.shapes.contains(state.shape_id)) {
       if (const auto shape = cursor::channel().shape(state.shape_id)) {
-        for (const auto &message : cursor::encode_shape(*shape, state.visible)) {
-          if (send_control_message(server, session, packetTypes[IDX_CURSOR_SHAPE], message, CTRL_CHANNEL_CURSOR_SHAPE, ENET_PACKET_FLAG_RELIABLE)) {
-            BOOST_LOG(warning) << "Couldn't send cursor shape "sv << state.shape_id;
-            return;
-          }
+        auto messages = cursor::encode_shape(*shape, state.visible, bulk::max_message);
+        BOOST_LOG(debug) << "Cursor shape "sv << shape->id << ": "sv << shape->width << 'x' << shape->height << ", "sv << shape->pixels.size() << " B in "sv
+                         << messages.size() << " messages"sv;
+        for (auto &message : messages) {
+          session->control.bulk.push({.type = static_cast<std::uint16_t>(packetTypes[IDX_CURSOR_SHAPE]), .channel = CTRL_CHANNEL_CURSOR_SHAPE, .payload = std::move(message)});
         }
         sent.shapes.insert(state.shape_id);
       }
@@ -1295,6 +1437,7 @@ namespace stream {
       for (auto *session : *server->_sessions) {
         if (session->config.monitor.hostCursor && session->control.peer && session->state.load(std::memory_order_acquire) == session::state_e::RUNNING) {
           send_cursor(server, session, snapshot.state, now);
+          pump_bulk(session);
         }
       }
       server->flush();
@@ -1474,7 +1617,12 @@ namespace stream {
 
           if (now > session->pingTimeout) {
             auto address = session->control.peer ? platf::from_sockaddr((sockaddr *) &session->control.peer->address.address) : session->control.expected_peer_address;
-            BOOST_LOG(info) << address << ": Ping Timeout"sv;
+            if (session->control.peer) {
+              const auto enet_now = enet_time_get();
+              BOOST_LOG(info) << address << ": Ping Timeout, "sv << connected_ms(*session) << " ms after connect: "sv << link_stats_t::sample(*session, enet_now).to_string(enet_now);
+            } else {
+              BOOST_LOG(info) << address << ": Ping Timeout"sv;
+            }
             session::stop(*session);
           }
 
@@ -1512,6 +1660,12 @@ namespace stream {
               auto hdr_info = hdr_queue->pop();
 
               send_hdr_mode(session, std::move(hdr_info));
+            }
+
+            if (now - session->control.link_logged_at >= link_log_interval) {
+              session->control.link_logged_at = now;
+              const auto enet_now = enet_time_get();
+              BOOST_LOG(debug) << "Control stream, "sv << connected_ms(*session) << " ms after connect: "sv << link_stats_t::sample(*session, enet_now).to_string(enet_now);
             }
           }
 

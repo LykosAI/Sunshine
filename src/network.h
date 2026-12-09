@@ -5,6 +5,7 @@
 #pragma once
 
 // standard includes
+#include <string>
 #include <tuple>
 #include <utility>
 
@@ -46,6 +47,53 @@ namespace net {
    * @brief Owning ENet packet pointer released with `enet_packet_destroy`.
    */
   using packet_t = util::safe_ptr<ENetPacket, enet_packet_destroy>;
+
+  /**
+   * @brief An ENet peer's link state at one moment, for diagnostics.
+   *
+   * Times are ENet times (`enet_time_get()`, milliseconds).
+   */
+  struct peer_stats_t {
+    enet_uint32 sampled_at = 0;  ///< When the sample was taken.
+    enet_uint32 round_trip_time = 0;  ///< Mean round-trip time of reliable commands.
+    enet_uint32 round_trip_time_variance = 0;  ///< Mean deviation of the round-trip time.
+    enet_uint32 last_receive_time = 0;  ///< When anything last arrived from the peer; 0 if nothing has.
+    enet_uint32 unacknowledged_since = 0;  ///< Send time of the oldest reliable command whose ack is overdue; 0 if none is.
+    enet_uint32 reliable_in_transit = 0;  ///< Reliable bytes sent and not yet acknowledged.
+    enet_uint32 packets_lost = 0;  ///< Reliable commands resent in the current loss period.
+    enet_uint32 packet_loss = 0;  ///< Mean reliable loss, out of `ENET_PEER_PACKET_LOSS_SCALE`.
+    enet_uint32 packet_throttle = 0;  ///< Share of the window in use, out of `ENET_PEER_PACKET_THROTTLE_SCALE`.
+    enet_uint32 window_size = 0;  ///< Reliable window before the throttle, in bytes.
+    enet_uint32 mtu = 0;  ///< Largest datagram ENet sends to the peer.
+    enet_uint32 timeout_minimum = 0;  ///< How long an overdue ack may stay missing before ENet drops the peer.
+
+    /**
+     * @brief Read the peer's state.
+     *
+     * @param peer Peer to read.
+     * @param now Current ENet time.
+     * @return The sample.
+     */
+    static peer_stats_t sample(const ENetPeer &peer, enet_uint32 now);
+
+    /**
+     * @brief Whether an ack had been overdue for the peer's minimum timeout by `now`.
+     *
+     * A disconnect that ENet reports for a peer sampled just before is its own timeout when this holds.
+     *
+     * @param now Current ENet time.
+     * @return `true` if ENet's timeout had expired.
+     */
+    bool timed_out(enet_uint32 now) const;
+
+    /**
+     * @brief Describe the sample on one log line, with ages measured to `now`.
+     *
+     * @param now Current ENet time.
+     * @return Human-readable description.
+     */
+    std::string to_string(enet_uint32 now) const;
+  };
 
   /**
    * @brief Enumerates supported net options.

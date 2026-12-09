@@ -157,6 +157,8 @@ set(SUNSHINE_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/logging.h"
         "${CMAKE_SOURCE_DIR}/src/main.cpp"
         "${CMAKE_SOURCE_DIR}/src/main.h"
+        "${CMAKE_SOURCE_DIR}/src/bulk_sender.cpp"
+        "${CMAKE_SOURCE_DIR}/src/bulk_sender.h"
         "${CMAKE_SOURCE_DIR}/src/cursor.cpp"
         "${CMAKE_SOURCE_DIR}/src/cursor.h"
         "${CMAKE_SOURCE_DIR}/src/crypto.cpp"
